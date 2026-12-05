@@ -39,9 +39,9 @@ One entry per line, edited by hand:
 Ported from [`remove-cuts.sh`](https://github.com/jveldboom/utils/blob/main/ffmpeg/remove-cuts.sh).
 
 - **Mute-only lists** copy the video and re-encode only the audio. Subtitles and chapters are kept; other lists drop them.
-- **Video** is re-encoded with a hardware encoder (VideoToolbox), one kept segment at a time. `--quality` defaults to 75: the 65 used by the script lost visible detail and cut the bitrate far below some sources. 75 makes larger files. `--jobs` encodes several at once. Without VideoToolbox it uses x264/x265.
+- **Video** is re-encoded with a hardware encoder (VideoToolbox), one kept segment at a time. Without `--quality`, it encodes six 4-second samples at different qualities and uses the highest one (40 to 80) whose samples are no bigger than the same frames of the source. A fixed quality grew some files to nearly twice their size (75) and cut others far below the source's bitrate (65). VideoToolbox's bitrate mode was tried and dropped: on a real sample it was bigger and scored lower on VMAF than quality mode. `--jobs` encodes several at once. Without VideoToolbox it uses x264/x265 at the source's bitrate.
 - **Cuts** snap to whole frames, so audio and video stay the same length.
-- **Audio** is decoded once, cut and muted by sample, and encoded once to AAC at 128 kbps per channel up to 640 kbps. AC-3 and E-AC-3 are decoded with `-drc_scale 0`, so ffmpeg doesn't compress the volume.
+- **Audio** is decoded once, cut and muted by sample, and encoded once. AC-3 and E-AC-3 up to 5.1 stay in their format at their own bitrate; the rest becomes AAC at 128 kbps per channel up to 640 kbps. AC-3 and E-AC-3 are decoded with `-drc_scale 0`, so ffmpeg doesn't compress the volume. ffmpeg's AC-3 and E-AC-3 encoders start 256 samples late, so that many samples are dropped before encoding and added back as silence at the end. Atmos is lost.
 - **HDR is kept** by default, but HDR10 brightness metadata is lost by the hardware encoder (a warning is shown). `--sdr` converts to SDR (needs ffmpeg with `zscale`).
 - **Smart cut** was prototyped and dropped. See [`spikes/smart-cut/`](../spikes/smart-cut/README.md).
 

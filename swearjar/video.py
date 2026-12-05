@@ -19,7 +19,11 @@ TONEMAP = (
     "tonemap=tonemap=hable:desat=0,zscale=transfer=bt709:matrix=bt709:range=tv,format=yuv420p"
 )
 # VideoToolbox quality, 1-100. Lower makes smaller files and loses more detail.
-QUALITY = 75
+# Without --quality, the highest quality in this range that keeps the video no
+# bigger than the source is picked.
+QUALITY_RANGE = (40, 80)
+QUALITY_SAMPLES = 6
+QUALITY_SAMPLE_SECONDS = 4
 SAMPLE_BYTES = 4  # 32-bit float, so loud audio can't clip before encoding
 CHUNK_SAMPLES = 1 << 16
 FFMPEG = ["ffmpeg", "-v", "error", "-nostdin", "-y"]
@@ -73,8 +77,44 @@ def kept_segments(times, video_end, removals):
     return segments
 
 
-def video_args(stream, sdr, encoders, quality=QUALITY):
-    """Return the filter and encoder arguments that match the source video."""
+def stream_bitrate(stream):
+    """Return a stream's bitrate in bits per second, or None if the file doesn't say."""
+    tags = {key.upper(): value for key, value in stream.get("tags", {}).items()}
+    for value in (stream.get("bit_rate"), tags.get("BPS"), tags.get("BPS-ENG")):
+        try:
+            if value and int(value) > 0:
+                return int(value)
+        except ValueError:
+            pass
+    return None
+
+
+def video_bitrate(info, stream):
+    """Return the source video's bitrate, estimated from the file size if it isn't stored."""
+    bitrate = stream_bitrate(stream)
+    if bitrate:
+        return bitrate
+    try:
+        total = int(info["format"]["bit_rate"])
+    except (KeyError, ValueError):
+        return None
+    others = [s for s in info["streams"] if s is not stream and s["codec_type"] in ("audio", "video")]
+    rates = [stream_bitrate(s) for s in others]
+    if None in rates:
+        return None
+    return total - sum(rates) if total > sum(rates) else None
+
+
+def hardware_encoder(stream, sdr, encoders):
+    return any(arg.endswith("_videotoolbox") for arg in video_args(stream, sdr, encoders, quality=1))
+
+
+def video_args(stream, sdr, encoders, quality=None, bitrate=None):
+    """Return the filter and encoder arguments that match the source video.
+
+    The Mac hardware encoder uses quality. Software encoders aim for the bitrate
+    if given, so the output is about the source's size, and otherwise CRF 18.
+    """
     transfer = stream.get("color_transfer")
     tonemap = sdr and transfer in HDR_TRANSFERS
     ten_bit = not tonemap and any(depth in stream.get("pix_fmt", "") for depth in ("10", "12"))
@@ -86,7 +126,8 @@ def video_args(stream, sdr, encoders, quality=QUALITY):
         args = ["-c:v", f"{codec}_videotoolbox", "-q:v", str(quality)]
         pix_fmt = "p010le" if ten_bit else "yuv420p"
     else:
-        args = ["-c:v", "libx264" if h264 else "libx265", "-crf", "18"]
+        args = ["-c:v", "libx264" if h264 else "libx265"]
+        args += ["-b:v", str(bitrate)] if bitrate else ["-crf", "18"]
         pix_fmt = "yuv420p10le" if ten_bit else "yuv420p"
     if not h264:
         args += ["-tag:v", "hvc1"]
@@ -182,6 +223,38 @@ def cut_samples(source, sink, frame_bytes, rate, segments, mutes):
             missing -= size
 
 
+# ffmpeg's AC-3 and E-AC-3 encoders start their output this many samples late.
+# The audio-only file is shifted to start at zero, which loses that delay.
+DOLBY_ENCODER_DELAY = 256
+
+
+class _SkipStart:
+    """A pipe that drops its first bytes, to make up for an encoder's delay."""
+
+    def __init__(self, pipe, size):
+        self.pipe, self.left = pipe, size
+
+    def write(self, data):
+        if self.left:
+            dropped = min(self.left, len(data))
+            data, self.left = data[dropped:], self.left - dropped
+        if data:
+            self.pipe.write(data)
+
+
+def audio_args(stream):
+    """Return encoder arguments: Dolby audio stays Dolby at its own bitrate, the rest becomes AAC."""
+    channels = stream["channels"]
+    codec = stream["codec_name"]
+    bitrate = stream_bitrate(stream)
+    # ffmpeg's AC-3 and E-AC-3 encoders take up to 5.1.
+    if codec in ("ac3", "eac3") and channels <= 6:
+        default = 640_000 if codec == "ac3" else 768_000
+        bitrate = min(bitrate or default, 640_000 if codec == "ac3" else 6_144_000)
+        return ["-c:a", codec, "-b:a", str(bitrate)]
+    return ["-c:a", "aac", "-b:a", f"{min(128 * channels, 640)}k"]
+
+
 def process_audio(video, stream, segments, mutes, output):
     """Decode one audio track, cut it by sample and encode it once."""
     channels = stream["channels"]
@@ -196,16 +269,21 @@ def process_audio(video, stream, segments, mutes, output):
         "-af", "aresample=async=1:first_pts=0",
         "-ac", str(channels), "-ar", str(rate), "-f", "f32le", "-",
     ]
-    bitrate = min(128 * channels, 640)
     encode = [
         *FFMPEG, "-f", "f32le", "-ar", str(rate), *layout_args, "-i", "-",
-        "-c:a", "aac", "-b:a", f"{bitrate}k", str(output),
+        *audio_args(stream), str(output),
     ]
     with tempfile.TemporaryFile() as errors:
         reader = subprocess.Popen(decode, stdout=subprocess.PIPE, stderr=errors)
         writer = subprocess.Popen(encode, stdin=subprocess.PIPE, stderr=errors)
+        frame_bytes = channels * SAMPLE_BYTES
+        args = audio_args(stream)
+        delay = DOLBY_ENCODER_DELAY if args[1] in ("ac3", "eac3") else 0
         try:
-            cut_samples(reader.stdout, writer.stdin, channels * SAMPLE_BYTES, rate, segments, mutes)
+            # Drop the delay from the start and add it back as silence at the end,
+            # so every sample decodes at its own time and the length is unchanged.
+            cut_samples(reader.stdout, _SkipStart(writer.stdin, delay * frame_bytes), frame_bytes, rate, segments, mutes)
+            writer.stdin.write(bytes(delay * frame_bytes))
             writer.stdin.close()
         except BrokenPipeError:
             pass  # reported from the exit code below
@@ -220,6 +298,64 @@ def process_audio(video, stream, segments, mutes, output):
         if writer.returncode or (reader.returncode and not stopped_early):
             errors.seek(0)
             raise SwearJarError(f"audio processing failed: {errors.read().decode(errors='replace').strip()}")
+
+
+def packet_bytes(video, start_time, segments):
+    """Return the video bytes of the frames inside the segments."""
+    intervals = ",".join(f"{max(s.start + start_time - 1, 0):.3f}%{s.end + start_time + 1:.3f}" for s in segments)
+    output = run([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", intervals,
+        "-show_entries", "packet=pts_time,size", "-of", "csv=p=0", str(video),
+    ])
+    seen, total = set(), 0
+    for line in output.decode().splitlines():
+        fields = line.split(",")
+        if len(fields) < 2 or fields[0] in ("", "N/A") or fields[0] in seen:
+            continue
+        seen.add(fields[0])
+        time = float(fields[0]) - start_time
+        if any(s.start - 0.0005 <= time < s.end - 0.0005 for s in segments):
+            total += int(fields[1])
+    return total
+
+
+def pick_quality(video, start_time, times, video_end, args_for, work, jobs):
+    """Return the highest quality whose video is no bigger than the source's.
+
+    Encodes a few short samples spread through the video and compares them with
+    the same frames of the source.
+    """
+    length = max(1, round(QUALITY_SAMPLE_SECONDS * len(times) / max(video_end - times[0], 0.001)))
+    count = max(1, min(QUALITY_SAMPLES, len(times) // length))
+    firsts = sorted({int(len(times) * (0.05 + 0.9 * (i + 0.5) / count)) for i in range(count)})
+    samples = [Segment(times, video_end, first, min(first + length, len(times))) for first in firsts]
+    budget = packet_bytes(video, start_time, samples)
+
+    def size(quality):
+        parts = [work / f"sample{quality}-{number}.mp4" for number in range(len(samples))]
+        with ThreadPoolExecutor(max_workers=max(jobs, 1)) as pool:
+            list(pool.map(lambda pair: encode_segment(video, pair[0], args_for(quality), pair[1]), zip(samples, parts)))
+        total = sum(
+            sum(int(packet) for packet in run([
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "packet=size", "-of", "csv=p=0", str(part),
+            ]).decode().split())
+            for part in parts
+        )
+        for part in parts:
+            part.unlink()
+        return total
+
+    low, high = QUALITY_RANGE
+    if size(low) > budget:
+        return low
+    while low < high:
+        middle = (low + high + 1) // 2
+        if size(middle) <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    return low
 
 
 def encode_segment(video, segment, args, output):
@@ -241,7 +377,7 @@ def step(name):
     print(f"{time.monotonic() - started:.1f}s", flush=True)
 
 
-def cut(video, entries, output, language="en", sdr=False, jobs=1, quality=QUALITY):
+def cut(video, entries, output, language="en", sdr=False, jobs=1, quality=None):
     """Write a copy of the video with the cut list applied."""
     video, output = Path(video), Path(output)
     info = probe(video)
@@ -284,14 +420,28 @@ def cut(video, entries, output, language="en", sdr=False, jobs=1, quality=QUALIT
         with step(f"Processing {len(tracks)} audio track(s)"):
             spans = None if segments is None else [(s.start, s.end) for s in segments]
             for number, stream in enumerate(tracks):
-                audio_files.append(work / f"audio{number}.m4a")
+                # MP4 audio files can't hold AC-3 or E-AC-3.
+                suffix = ".m4a" if audio_args(stream)[1] == "aac" else ".mka"
+                audio_files.append(work / f"audio{number}{suffix}")
                 process_audio(video, stream, spans, mutes, audio_files[-1])
 
         if segments is None:
             inputs = ["-i", str(video)]
         else:
             encoders = run(["ffmpeg", "-v", "error", "-encoders"]).decode()
-            args = video_args(picture, sdr, encoders, quality)
+            bitrate = None
+            if hardware_encoder(picture, sdr, encoders):
+                if quality is None:
+                    with step("Choosing a quality that keeps the source's size"):
+                        quality = pick_quality(
+                            video, start_time, times, video_end,
+                            lambda q: video_args(picture, sdr, encoders, q), work, jobs,
+                        )
+                print(f"Encoding at quality {quality}")
+            elif quality is None:
+                bitrate = video_bitrate(info, picture)
+                print(f"Encoding at the source's bitrate, {bitrate / 1e6:.1f} Mbps" if bitrate else "Encoding at CRF 18")
+            args = video_args(picture, sdr, encoders, quality, bitrate)
             parts = [work / f"{number:05}.mp4" for number in range(len(segments))]
             with step(f"Encoding {len(segments)} video segment(s)"):
                 with ThreadPoolExecutor(max_workers=max(jobs, 1)) as pool:

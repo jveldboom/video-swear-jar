@@ -43,16 +43,38 @@ class AudioStreamsTest(unittest.TestCase):
         self.assertEqual(video.audio_streams([stream("hin"), stream("tha")], "en"), [stream("hin"), stream("tha")])
 
 
+class AudioArgsTest(unittest.TestCase):
+    def test_dolby_stays_dolby_at_its_own_bitrate(self):
+        eac3 = {"codec_name": "eac3", "channels": 6, "tags": {"BPS": "768000"}}
+        self.assertEqual(video.audio_args(eac3), ["-c:a", "eac3", "-b:a", "768000"])
+        ac3 = {"codec_name": "ac3", "channels": 6, "bit_rate": "448000"}
+        self.assertEqual(video.audio_args(ac3), ["-c:a", "ac3", "-b:a", "448000"])
+
+    def test_other_audio_becomes_aac(self):
+        self.assertEqual(video.audio_args({"codec_name": "dts", "channels": 6})[1], "aac")
+        # ffmpeg can't encode 7.1 E-AC-3.
+        self.assertEqual(video.audio_args({"codec_name": "eac3", "channels": 8})[1], "aac")
+
+
 class VideoArgsTest(unittest.TestCase):
     HDR = {"codec_name": "hevc", "pix_fmt": "yuv420p10le", "color_transfer": "smpte2084"}
 
     def test_quality_sets_the_hardware_encoder(self):
-        def quality(**options):
-            args = video.video_args(self.HDR, False, "hevc_videotoolbox", **options)
-            return args[args.index("-q:v") + 1]
+        args = video.video_args(self.HDR, False, "hevc_videotoolbox", quality=65)
+        self.assertEqual(args[args.index("-q:v") + 1], "65")
+        self.assertTrue(video.hardware_encoder(self.HDR, False, "hevc_videotoolbox"))
 
-        self.assertEqual(quality(), "75")
-        self.assertEqual(quality(quality=65), "65")
+    def test_software_encoder_aims_for_the_bitrate(self):
+        args = video.video_args(self.HDR, False, "libx265", bitrate=20_000_000)
+        self.assertEqual(args[args.index("-b:v") + 1], "20000000")
+        self.assertIn("-crf", video.video_args(self.HDR, False, "libx265"))
+        self.assertFalse(video.hardware_encoder(self.HDR, False, "libx265"))
+
+    def test_reads_the_bitrate_from_stream_or_tags(self):
+        self.assertEqual(video.stream_bitrate({"bit_rate": "5000"}), 5000)
+        self.assertEqual(video.stream_bitrate({"tags": {"BPS": "6000"}}), 6000)
+        self.assertEqual(video.stream_bitrate({"tags": {"BPS-eng": "7000"}}), 7000)
+        self.assertIsNone(video.stream_bitrate({"bit_rate": "N/A"}))
 
     def test_keeps_hdr_unless_asked_for_sdr(self):
         kept = video.video_args(self.HDR, False, "hevc_videotoolbox")
@@ -134,6 +156,47 @@ class CutCommandTest(unittest.TestCase):
         self.assertGreater(self.loudest(samples, 5.5, 6.0), 0.05)
         self.assertGreater(self.loudest(samples, 7.5, 8.0), 0.05)
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["movie-cuts.txt", "movie.mkv", "movie_cut.mkv"])
+
+    def clicks(self, path):
+        """Times of the clicks, decoded the way the cut command reads audio."""
+        data = subprocess.run([
+            "ffmpeg", "-v", "error", "-drc_scale", "0", "-i", str(path), "-map", "0:a:0",
+            "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-f", "f32le", "-",
+        ], check=True, capture_output=True).stdout
+        found, last = [], -48000
+        for index, sample in enumerate(array.array("f", data)):
+            # A click starts at the first loud sample after half a second without one.
+            if abs(sample) > 0.3:
+                if index - last > 24000:
+                    found.append(index / 48000)
+                last = index
+        return found
+
+    def test_audio_lines_up_to_the_sample(self):
+        clicks = self.dir / "clicks.mkv"
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-i", str(self.video),
+            "-f", "lavfi", "-i", "aevalsrc='if(lt(mod(t+0.5,1),0.002),0.8,0)':s=48000:d=12",
+            "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "ac3", str(clicks),
+        ], check=True)
+        clicks.replace(self.video)
+        source = self.clicks(self.video)
+        output = self.cut("00:00:02.700 - 00:00:04.000\n")
+        self.assertEqual(self.streams(output)[1]["codec_name"], "ac3")
+
+        # Audio sample 0 is the file's start time, as when the cut command reads it.
+        start = float(video.probe(self.video)["format"]["start_time"])
+        times, end = video.frame_times(self.video, start)
+        expected, offset = [], 0.0
+        for segment in video.kept_segments(times, end, [(2.7, 4.0)]):
+            expected += [t - segment.start + offset for t in source if segment.start <= t < segment.end]
+            offset += segment.end - segment.start
+        info = video.probe(output)
+        origin = float(info["streams"][0]["start_time"]) - float(info["format"]["start_time"])
+        found = [t - origin for t in self.clicks(output)]
+        self.assertEqual(len(found), len(expected))
+        for got, want in zip(found, expected):
+            self.assertAlmostEqual(got, want, delta=0.001)
 
     def test_mute_only_copies_the_video(self):
         output = self.cut("00:00:03 - 00:00:05 [mute]\n")

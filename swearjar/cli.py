@@ -106,8 +106,9 @@ def build_parser():
     command.add_argument("--language", default="en", help="audio language to keep (default: %(default)s)")
     command.add_argument("--sdr", action="store_true", help="convert HDR video to standard (SDR) color")
     command.add_argument(
-        "--quality", type=int, choices=range(1, 101), metavar="1-100", default=video_cut.QUALITY,
-        help="Mac hardware encoder quality; lower makes smaller files (default: %(default)s)",
+        "--quality", type=int, choices=range(1, 101), metavar="1-100",
+        help="Mac hardware encoder quality; lower makes smaller files (default: the highest "
+             "quality that keeps the video no bigger than the source's)",
     )
     command.add_argument(
         "--jobs", type=int, default=1,
