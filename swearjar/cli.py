@@ -107,8 +107,9 @@ def build_parser():
     command.add_argument("--sdr", action="store_true", help="convert HDR video to standard (SDR) color")
     command.add_argument(
         "--quality", type=int, choices=range(1, 101), metavar="1-100",
-        help="Mac hardware encoder quality; lower makes smaller files (default: the highest "
-             "quality that keeps the video no bigger than the source's)",
+        help="use the Mac hardware encoder at this quality; lower makes smaller files "
+             "(default: the best quality that keeps the video no bigger than the source's, "
+             "with the software encoder for low-bitrate sources up to 1080p)",
     )
     command.add_argument(
         "--jobs", type=int, default=1,

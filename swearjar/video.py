@@ -22,6 +22,12 @@ TONEMAP = (
 # Without --quality, the highest quality in this range that keeps the video no
 # bigger than the source is picked.
 QUALITY_RANGE = (40, 80)
+# x264/x265 CRF, used without VideoToolbox and for low-bitrate sources up to
+# 1080p, where they keep much more detail at the same size. Lower is better.
+CRF_RANGE = (14, 40)
+# Bits per pixel per frame below which a source counts as low bitrate.
+LOW_BITRATE = 0.06
+SOFTWARE_MAX_PIXELS = 1920 * 1088
 QUALITY_SAMPLES = 6
 QUALITY_SAMPLE_SECONDS = 4
 SAMPLE_BYTES = 4  # 32-bit float, so loud audio can't clip before encoding
@@ -105,15 +111,24 @@ def video_bitrate(info, stream):
     return total - sum(rates) if total > sum(rates) else None
 
 
-def hardware_encoder(stream, sdr, encoders):
-    return any(arg.endswith("_videotoolbox") for arg in video_args(stream, sdr, encoders, quality=1))
+def has_hardware_encoder(stream, sdr, encoders):
+    return any(arg.endswith("_videotoolbox") for arg in video_args(stream, sdr, encoders, 1))
 
 
-def video_args(stream, sdr, encoders, quality=None, bitrate=None):
+def prefers_software(info, stream, frame_rate):
+    """True for a low-bitrate source small enough to encode in software in reasonable time."""
+    pixels = int(stream.get("width", 0)) * int(stream.get("height", 0))
+    bitrate = video_bitrate(info, stream)
+    if not pixels or not bitrate or pixels > SOFTWARE_MAX_PIXELS:
+        return False
+    return bitrate / (pixels * frame_rate) < LOW_BITRATE
+
+
+def video_args(stream, sdr, encoders, setting, software=False):
     """Return the filter and encoder arguments that match the source video.
 
-    The Mac hardware encoder uses quality. Software encoders aim for the bitrate
-    if given, so the output is about the source's size, and otherwise CRF 18.
+    setting is the VideoToolbox quality, or the CRF for the software encoders,
+    which are used without VideoToolbox or when software is set.
     """
     transfer = stream.get("color_transfer")
     tonemap = sdr and transfer in HDR_TRANSFERS
@@ -122,12 +137,13 @@ def video_args(stream, sdr, encoders, quality=None, bitrate=None):
     h264 = stream.get("codec_name") == "h264" and not ten_bit
     codec = "h264" if h264 else "hevc"
 
-    if f"{codec}_videotoolbox" in encoders:
-        args = ["-c:v", f"{codec}_videotoolbox", "-q:v", str(quality)]
+    if f"{codec}_videotoolbox" in encoders and not software:
+        args = ["-c:v", f"{codec}_videotoolbox", "-q:v", str(setting)]
         pix_fmt = "p010le" if ten_bit else "yuv420p"
     else:
-        args = ["-c:v", "libx264" if h264 else "libx265"]
-        args += ["-b:v", str(bitrate)] if bitrate else ["-crf", "18"]
+        args = ["-c:v", "libx264" if h264 else "libx265", "-crf", str(setting)]
+        if not h264:
+            args += ["-x265-params", "log-level=error"]
         pix_fmt = "yuv420p10le" if ten_bit else "yuv420p"
     if not h264:
         args += ["-tag:v", "hvc1"]
@@ -319,11 +335,11 @@ def packet_bytes(video, start_time, segments):
     return total
 
 
-def pick_quality(video, start_time, times, video_end, args_for, work, jobs):
-    """Return the highest quality whose video is no bigger than the source's.
+def pick_setting(video, start_time, times, video_end, args_for, work, jobs, settings, higher_is_better):
+    """Return the best encoder setting whose video is no bigger than the source's.
 
     Encodes a few short samples spread through the video and compares them with
-    the same frames of the source.
+    the same frames of the source. settings is the (lowest, highest) to try.
     """
     length = max(1, round(QUALITY_SAMPLE_SECONDS * len(times) / max(video_end - times[0], 0.001)))
     count = max(1, min(QUALITY_SAMPLES, len(times) // length))
@@ -346,16 +362,19 @@ def pick_quality(video, start_time, times, video_end, args_for, work, jobs):
             part.unlink()
         return total
 
-    low, high = QUALITY_RANGE
-    if size(low) > budget:
-        return low
+    # Search from the smallest-file end: the best setting that still fits.
+    low, high = settings
+    if not higher_is_better:
+        low, high = -high, -low
+    if size(abs(low)) > budget:
+        return abs(low)
     while low < high:
         middle = (low + high + 1) // 2
-        if size(middle) <= budget:
+        if size(abs(middle)) <= budget:
             low = middle
         else:
             high = middle - 1
-    return low
+    return abs(low)
 
 
 def encode_segment(video, segment, args, output):
@@ -429,19 +448,21 @@ def cut(video, entries, output, language="en", sdr=False, jobs=1, quality=None):
             inputs = ["-i", str(video)]
         else:
             encoders = run(["ffmpeg", "-v", "error", "-encoders"]).decode()
-            bitrate = None
-            if hardware_encoder(picture, sdr, encoders):
-                if quality is None:
-                    with step("Choosing a quality that keeps the source's size"):
-                        quality = pick_quality(
-                            video, start_time, times, video_end,
-                            lambda q: video_args(picture, sdr, encoders, q), work, jobs,
-                        )
-                print(f"Encoding at quality {quality}")
-            elif quality is None:
-                bitrate = video_bitrate(info, picture)
-                print(f"Encoding at the source's bitrate, {bitrate / 1e6:.1f} Mbps" if bitrate else "Encoding at CRF 18")
-            args = video_args(picture, sdr, encoders, quality, bitrate)
+            frame_rate = len(times) / max(video_end - times[0], 0.001)
+            hardware = has_hardware_encoder(picture, sdr, encoders)
+            software = not hardware or (quality is None and prefers_software(info, picture, frame_rate))
+            if software and hardware:
+                print("Low-bitrate source: using the software encoder, which keeps more detail")
+            setting = None if software else quality
+            if setting is None:
+                with step("Choosing a quality that keeps the source's size"):
+                    setting = pick_setting(
+                        video, start_time, times, video_end,
+                        lambda value: video_args(picture, sdr, encoders, value, software), work, jobs,
+                        CRF_RANGE if software else QUALITY_RANGE, higher_is_better=not software,
+                    )
+            print(f"Encoding at CRF {setting}" if software else f"Encoding at quality {setting}")
+            args = video_args(picture, sdr, encoders, setting, software)
             parts = [work / f"{number:05}.mp4" for number in range(len(segments))]
             with step(f"Encoding {len(segments)} video segment(s)"):
                 with ThreadPoolExecutor(max_workers=max(jobs, 1)) as pool:

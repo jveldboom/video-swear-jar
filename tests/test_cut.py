@@ -60,15 +60,27 @@ class VideoArgsTest(unittest.TestCase):
     HDR = {"codec_name": "hevc", "pix_fmt": "yuv420p10le", "color_transfer": "smpte2084"}
 
     def test_quality_sets_the_hardware_encoder(self):
-        args = video.video_args(self.HDR, False, "hevc_videotoolbox", quality=65)
+        args = video.video_args(self.HDR, False, "hevc_videotoolbox", 65)
         self.assertEqual(args[args.index("-q:v") + 1], "65")
-        self.assertTrue(video.hardware_encoder(self.HDR, False, "hevc_videotoolbox"))
+        self.assertTrue(video.has_hardware_encoder(self.HDR, False, "hevc_videotoolbox"))
 
-    def test_software_encoder_aims_for_the_bitrate(self):
-        args = video.video_args(self.HDR, False, "libx265", bitrate=20_000_000)
-        self.assertEqual(args[args.index("-b:v") + 1], "20000000")
-        self.assertIn("-crf", video.video_args(self.HDR, False, "libx265"))
-        self.assertFalse(video.hardware_encoder(self.HDR, False, "libx265"))
+    def test_software_encoder_uses_crf(self):
+        for encoders in ("libx265", "hevc_videotoolbox libx265"):
+            args = video.video_args(self.HDR, False, encoders, 22, software="videotoolbox" in encoders)
+            self.assertEqual(args[1], "libx265")
+            self.assertEqual(args[args.index("-crf") + 1], "22")
+            self.assertIn("yuv420p10le", args)
+        self.assertFalse(video.has_hardware_encoder(self.HDR, False, "libx265"))
+
+    def test_software_only_for_low_bitrate_up_to_1080p(self):
+        def prefers(width, height, bitrate):
+            stream = {"codec_type": "video", "width": width, "height": height, "bit_rate": str(bitrate)}
+            return video.prefers_software({"streams": [stream], "format": {}}, stream, 24)
+
+        self.assertTrue(prefers(1920, 800, 1_200_000))
+        self.assertFalse(prefers(1920, 800, 8_000_000))
+        self.assertFalse(prefers(3840, 2160, 3_000_000))  # 4K would take hours in software
+        self.assertFalse(prefers(1920, 800, 0))  # unknown bitrate
 
     def test_reads_the_bitrate_from_stream_or_tags(self):
         self.assertEqual(video.stream_bitrate({"bit_rate": "5000"}), 5000)
@@ -77,10 +89,10 @@ class VideoArgsTest(unittest.TestCase):
         self.assertIsNone(video.stream_bitrate({"bit_rate": "N/A"}))
 
     def test_keeps_hdr_unless_asked_for_sdr(self):
-        kept = video.video_args(self.HDR, False, "hevc_videotoolbox")
+        kept = video.video_args(self.HDR, False, "hevc_videotoolbox", 65)
         self.assertIn("p010le", kept)
         self.assertIn("smpte2084", kept)
-        converted = video.video_args(self.HDR, True, "hevc_videotoolbox")
+        converted = video.video_args(self.HDR, True, "hevc_videotoolbox", 65)
         self.assertIn(video.TONEMAP, converted)
         self.assertNotIn("smpte2084", converted)
 
@@ -109,6 +121,7 @@ class CutCommandTest(unittest.TestCase):
             code = cli.main(["cut", str(self.video), *args])
         self.assertEqual(code, 0, errors.getvalue())
         self.assertNotIn("Warning", out.getvalue())
+        self.printed = out.getvalue()
         return self.dir / "movie_cut.mkv"
 
     def streams(self, path):
@@ -197,6 +210,28 @@ class CutCommandTest(unittest.TestCase):
         self.assertEqual(len(found), len(expected))
         for got, want in zip(found, expected):
             self.assertAlmostEqual(got, want, delta=0.001)
+
+    def video_bytes(self, path):
+        return sum(int(size) for size in subprocess.run([
+            "ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "packet=size",
+            "-of", "csv=p=0", str(path),
+        ], check=True, capture_output=True, text=True).stdout.split())
+
+    def test_low_bitrate_source_uses_software_and_keeps_its_size(self):
+        low = self.dir / "low.mkv"
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-i", str(self.video), "-map", "0",
+            "-c:v", "libx264", "-b:v", "60k", "-g", "48", "-c:a", "copy", str(low),
+        ], check=True)
+        low.replace(self.video)
+        output = self.cut("00:00:03 - 00:00:04\n")
+        self.assertIn("Encoding at CRF", self.printed)
+
+        times, end = video.frame_times(self.video, 0)
+        planned = sum(s.frames for s in video.kept_segments(times, end, [(3, 4)]))
+        self.assertEqual(int(self.streams(output)[0]["nb_read_packets"]), planned)
+        # Allow for container and stream header differences on a tiny file.
+        self.assertLess(self.video_bytes(output), self.video_bytes(self.video) * 1.1)
 
     def test_mute_only_copies_the_video(self):
         output = self.cut("00:00:03 - 00:00:05 [mute]\n")
