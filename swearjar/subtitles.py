@@ -27,7 +27,7 @@ def language_codes(language):
     return next((group for group in LANGUAGE_ALIASES if language in group), {language})
 
 
-def _run(args):
+def run(args):
     try:
         return subprocess.run(args, capture_output=True, check=True).stdout
     except FileNotFoundError:
@@ -38,7 +38,7 @@ def _run(args):
 
 
 def subtitle_streams(video):
-    output = _run([
+    output = run([
         "ffprobe", "-v", "error", "-select_streams", "s",
         "-show_entries", "stream=index,codec_name:stream_tags=language,title:stream_disposition=forced",
         "-of", "json", str(video),
@@ -68,7 +68,7 @@ def choose_stream(streams, language):
 
 
 def extract(video, stream_index):
-    output = _run([
+    output = run([
         "ffmpeg", "-v", "error", "-i", str(video),
         "-map", f"0:{stream_index}", "-f", "srt", "-",
     ])

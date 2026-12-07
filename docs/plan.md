@@ -9,7 +9,7 @@ The problem it solves: finding good subtitles and picking out every swear word b
 | Command | What it does | State |
 |---|---|---|
 | `swearjar find movie.mkv` | Write `movie-cuts.txt` from the video's subtitles | Embedded, `.srt` next to the video and `--srt` work; online search to do |
-| `swearjar cut movie.mkv` | Apply the cut list | To do |
+| `swearjar cut movie.mkv` | Apply the cut list to make `movie_cut.mkv` | Works on short excerpts; full-length test and speed to do |
 
 ## Finding subtitles
 
@@ -36,25 +36,16 @@ One entry per line, edited by hand:
 
 ## Cutting
 
-Port [`remove-cuts.sh`](https://github.com/jveldboom/utils/blob/main/ffmpeg/remove-cuts.sh), which has worked well in real use.
+Ported from [`remove-cuts.sh`](https://github.com/jveldboom/utils/blob/main/ffmpeg/remove-cuts.sh).
 
-- **Mute-only lists** copy the video and re-encode only the audio.
-- **Video** is re-encoded whole with a hardware encoder (VideoToolbox `-q:v 65`).
-- **HDR is kept** by default; `--sdr` converts to SDR (needs ffmpeg with `zscale`).
-- **Audio** is encoded once, to AAC at 128 kbps per channel up to 640 kbps, with all channels. Decode AC-3 and E-AC-3 with `-drc_scale 0`, so ffmpeg doesn't compress the volume.
-- **Speed:** time each step first, then try parallel segments and hardware decoding.
-- Smart cut was prototyped and dropped. See [`spikes/smart-cut/`](../spikes/smart-cut/README.md).
+- **Mute-only lists** copy the video and re-encode only the audio. Subtitles and chapters are kept; other lists drop them.
+- **Video** is re-encoded with a hardware encoder (VideoToolbox), one kept segment at a time. `--quality` defaults to 75: the 65 used by the script lost visible detail and cut the bitrate far below some sources. 75 makes larger files. `--jobs` encodes several at once. Without VideoToolbox it uses x264/x265.
+- **Cuts** snap to whole frames, so audio and video stay the same length.
+- **Audio** is decoded once, cut and muted by sample, and encoded once to AAC at 128 kbps per channel up to 640 kbps. AC-3 and E-AC-3 are decoded with `-drc_scale 0`, so ffmpeg doesn't compress the volume.
+- **HDR is kept** by default, but HDR10 brightness metadata is lost by the hardware encoder (a warning is shown). `--sdr` converts to SDR (needs ffmpeg with `zscale`).
+- **Smart cut** was prototyped and dropped. See [`spikes/smart-cut/`](../spikes/smart-cut/README.md).
 
-Known problems in the script, each to be fixed with a test:
-
-| Problem | Result | Fix |
-|---|---|---|
-| Kept stretch under 1s | Run aborts | Format durations with a leading zero |
-| One cut inside another | Part of the outer cut stays in | Merge overlapping ranges |
-| Audio tagged only another language, or untagged | Output has no audio | Fall back to all audio tracks |
-| Indented line, or `to` instead of `-` | Silently skipped | Fail with the line number |
-| No arguments | `$1: unbound variable` | Show usage |
-| AAC encoded per segment | Audio drifts longer with each cut | Keep segment audio as PCM, encode once |
+To do: time a full-length file, then pick a default for `--jobs` and consider hardware decoding.
 
 ## Setup
 
